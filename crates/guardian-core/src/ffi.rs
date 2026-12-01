@@ -245,8 +245,12 @@ pub unsafe extern "C" fn guardian_poll_event(
                 GuardianEvent::State(s) => {
                     serde_json::json!({"type":"state","state": state_code(s)})
                 }
-                GuardianEvent::NetStatus(ns) => serde_json::json!({
+                GuardianEvent::NetStatus {
+                    status: ns,
+                    reconnected,
+                } => serde_json::json!({
                     "type":"net",
+                    "reconnected": reconnected,
                     "status": match ns {
                         NetStatus::Connected => "connected",
                         NetStatus::CaptivePortal { .. } => "captive",
@@ -259,9 +263,10 @@ pub unsafe extern "C" fn guardian_poll_event(
                         _ => String::new(),
                     }
                 }),
-                GuardianEvent::AuthResult(o) => serde_json::json!({
+                GuardianEvent::AuthResult { outcome: o, notify } => serde_json::json!({
                     "type":"auth",
                     "ok": o.is_ok(),
+                    "notify": notify,
                     "detail": match o {
                         AuthOutcome::Success => "success".to_string(),
                         AuthOutcome::AlreadyOnline => "already_online".to_string(),
@@ -412,10 +417,15 @@ const ERROR_SUCCESS: i32 = 0;
 const REG_SZ: u32 = REG_VALUE_TYPE_SZ;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 
-
 #[link(name = "advapi32")]
 unsafe extern "system" {
-    fn RegOpenKeyExW(hkey: usize, subkey: *const u16, options: u32, sam: u32, result: *mut usize) -> i32;
+    fn RegOpenKeyExW(
+        hkey: usize,
+        subkey: *const u16,
+        options: u32,
+        sam: u32,
+        result: *mut usize,
+    ) -> i32;
     fn RegCreateKeyExW(
         hkey: usize,
         subkey: *const u16,
@@ -447,7 +457,6 @@ unsafe extern "system" {
     fn RegDeleteValueW(hkey: usize, name: *const u16) -> i32;
 }
 
-
 fn run_key_utf16() -> Vec<u16> {
     "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
         .encode_utf16()
@@ -456,7 +465,10 @@ fn run_key_utf16() -> Vec<u16> {
 }
 
 fn value_name_utf16() -> Vec<u16> {
-    "CampusAuthGuardian".encode_utf16().chain(std::iter::once(0)).collect()
+    "CampusAuthGuardian"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 fn utf16z(s: &str) -> Vec<u16> {
@@ -511,9 +523,7 @@ fn autostart_query() -> Option<bool> {
     let key = run_key_utf16();
     let name = value_name_utf16();
     let mut hk = 0usize;
-    let rc = unsafe {
-        RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_READ, &mut hk)
-    };
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_READ, &mut hk) };
     if rc == ERROR_FILE_NOT_FOUND {
         return Some(false);
     }
@@ -523,7 +533,14 @@ fn autostart_query() -> Option<bool> {
     let mut typ: u32 = 0;
     let mut cb: u32 = 0;
     let rc = unsafe {
-        RegQueryValueExW(hk, name.as_ptr(), std::ptr::null_mut(), &mut typ, std::ptr::null_mut(), &mut cb)
+        RegQueryValueExW(
+            hk,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut typ,
+            std::ptr::null_mut(),
+            &mut cb,
+        )
     };
     unsafe { RegCloseKey(hk) };
     if rc == ERROR_SUCCESS && typ == REG_SZ && cb > 0 {
@@ -534,7 +551,6 @@ fn autostart_query() -> Option<bool> {
         None
     }
 }
-
 
 /// # Safety
 /// 测试辅助：销毁全局单例（生产代码禁止调用）。

@@ -106,8 +106,8 @@ namespace CampusAuthGuardian
                     {
                         string status = root.TryGetProperty("status", out var s) ? s.GetString() ?? "" : "";
                         var detail = root.TryGetProperty("detail", out var d) ? d.GetString() : null;
-
-                        // Internet 连通性卡
+                        bool reconnected = root.TryGetProperty("reconnected", out var recEl)
+                            && recEl.ValueKind == JsonValueKind.True;
                         (Windows.UI.Color netColor, string netText, string netSub) = status switch
                         {
                             "connected" => (MSGB(0x6C, 0xB8, 0x3F), "已连通", "可直接访问互联网"),
@@ -148,11 +148,21 @@ namespace CampusAuthGuardian
                         {
                             "connected" => "网络已连接",
                             "captive" => "需要认证",
+                            "dns_pending" => "认证生效中",
                             _ => "网络不可达",
                         };
                         StatusLight.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(netColor);
-                        if (status == "connected") DetailText.Text = "认证有效，网络畅通";
+                        if (status == "connected")
+                        {
+                            DetailText.Text = "认证有效，网络畅通";
+                            StatusInfoBar.IsOpen = false;
+                            if (reconnected)
+                            {
+                                _tray.ShowBalloon("校园网已重连", "断网后已恢复网络连接");
+                            }
+                        }
                         else if (status == "captive") DetailText.Text = "检测到认证门户，需要 Portal 登录";
+                        else if (status == "dns_pending") DetailText.Text = "认证已通过，等待网络生效…";
                         else DetailText.Text = "无法连接检测服务器";
                     }
                     else if (type == "auth")
@@ -160,6 +170,8 @@ namespace CampusAuthGuardian
                         bool ok = root.TryGetProperty("ok", out var okEl)
                             && (okEl.ValueKind == JsonValueKind.True
                                 || (okEl.ValueKind == JsonValueKind.String && okEl.GetString() == "true"));
+                        bool notify = root.TryGetProperty("notify", out var nEl)
+                            && nEl.ValueKind == JsonValueKind.True;
                         string detail = root.TryGetProperty("detail", out var m) ? m.GetString() ?? "" : "";
                         LastUpdateTime.Text = $"最近认证：{DateTime.Now:HH:mm:ss}";
                         if (ok)
@@ -172,7 +184,10 @@ namespace CampusAuthGuardian
                             AuthStatusText.Text = "已认证";
                             AuthDetailText.Text = DetailText.Text;
                             StatusInfoBar.IsOpen = false;
-                            _tray.ShowBalloon("校园网认证", detail == "already_online" ? "已在线，无需重复认证" : "认证成功，网络已连接");
+                            if (notify)
+                            {
+                                _tray.ShowBalloon("校园网已重连", "断网后已自动重新认证并恢复连接");
+                            }
                         }
                         else
                         {
@@ -188,7 +203,6 @@ namespace CampusAuthGuardian
                             StatusInfoBar.Title = "校园网认证失败";
                             StatusInfoBar.Message = reason;
                             StatusInfoBar.IsOpen = true;
-                            _tray.ShowBalloon("校园网认证失败", reason);
                         }
                         RefreshLogs();
                     }

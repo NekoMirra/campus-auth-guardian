@@ -3,7 +3,7 @@
 //! 设计原则：
 //! - 全部使用原生直连 TCP，彻底绕过系统代理与 HTTP_PROXY 环境变量。
 //! - 优先查询校园网门户 80 端口 `/drcom/chkstatus`（纯内网 IP 直连，零 DNS 依赖），
-//!   在未认证且外网 DNS 被阻断时也能立刻识别为 CaptivePortal，杜绝 DnsPending 死循环。
+//!   在未认证且外网 DNS 被阻断时也能立刻识别为 CaptivePortal，杜绝 DnsPending 无限循环。
 //! - 读取 HTTP 响应头 + 前 8KB body，识别 3xx 门户跳转与 200 OK JS/meta 劫持页，
 //!   同时排除正常网站同域 HTTP→HTTPS 升级跳转造成的误判。
 
@@ -17,8 +17,8 @@ use crate::config::Config;
 use crate::ipdetect::is_valid_campus_ip;
 use crate::log_warn;
 
-/// 纯 IP 外网 HTTP 探测地址（阿里公共 DNS HTTP 端口，不依赖 DNS 解析）。
-const RAW_IP_PROBE_HOST: &str = "223.5.5.5";
+/// 纯 IP 外网 HTTP 探测地址（不依赖本机 DNS；任一返回非劫持有效 HTTP 响应即表明外网已放行）。
+const RAW_IP_PROBE_HOSTS: &[&str] = &["223.5.5.5", "1.1.1.1"];
 /// 标准 HTTP 204 连通性校验地址（当 check_url 出现同域 HTTPS 跳转时用于二次确认）。
 const STANDARD_204_URL: &str = "http://connect.rom.miui.com/generate_204";
 
@@ -82,7 +82,12 @@ pub fn parse_chkstatus_jsonp(text: &str) -> Option<PortalStatus> {
     let client_ip = pick_ip(&["v46ip", "v4ip", "ss5"]);
     let ac_ip = pick_ip(&["ss6"]);
     let mac = ["olmac", "ss4"].iter().find_map(|k| {
-        let m = v.get(*k)?.as_str()?.trim().replace(['-', ':'], "").to_ascii_lowercase();
+        let m = v
+            .get(*k)?
+            .as_str()?
+            .trim()
+            .replace(['-', ':'], "")
+            .to_ascii_lowercase();
         (m.len() == 12 && m != "000000000000" && m != "111111111111").then_some(m)
     });
     let uid = v
@@ -107,7 +112,14 @@ fn json_i64(v: &Value) -> Option<i64> {
 
 /// 直连门户 80 端口查询 `/drcom/chkstatus`，返回权威在线状态与客户端真实 IPv4。
 pub fn query_drcom_status(portal_host: &str, timeout: Duration) -> Option<PortalStatus> {
-    let resp = raw_http_get(portal_host, 80, "/drcom/chkstatus?callback=dr1002", portal_host, timeout).ok()?;
+    let resp = raw_http_get(
+        portal_host,
+        80,
+        "/drcom/chkstatus?callback=dr1002",
+        portal_host,
+        timeout,
+    )
+    .ok()?;
     if resp.status != 200 {
         return None;
     }
@@ -139,7 +151,11 @@ pub fn check_with_portal(check_url: &str, auth_url: &str, timeout: Duration) -> 
     // 3) 若 check_url 因同域 HTTPS 跳转或异常未通过，再用标准 204 端点二次确认
     if let NetStatus::Disconnected { .. } = outer {
         if !check_url.eq_ignore_ascii_case(STANDARD_204_URL) {
-            if let NetStatus::Connected = check_url_inner(STANDARD_204_URL, timeout.min(Duration::from_secs(4)), portal_status.as_ref()) {
+            if let NetStatus::Connected = check_url_inner(
+                STANDARD_204_URL,
+                timeout.min(Duration::from_secs(4)),
+                portal_status.as_ref(),
+            ) {
                 return NetStatus::Connected;
             }
         }
@@ -159,22 +175,36 @@ fn check_url_inner(url: &str, timeout: Duration, portal: Option<&PortalStatus>) 
     }
     let (host, port, path) = match parse_http_url(url) {
         Some(p) => p,
-        None => return NetStatus::Disconnected { reason: format!("非法检测地址: {url}") },
+        None => {
+            return NetStatus::Disconnected {
+                reason: format!("非法检测地址: {url}"),
+            }
+        }
     };
 
     match raw_http_get(&host, port, &path, &host, timeout) {
         Ok(resp) => classify_http_response(&host, &path, &resp),
         Err(RawHttpErr::DnsFailed(e)) => {
-            // 未认证时外网 DNS 常被学校网关直接丢弃（os error 11001）
-            if let Some(redirect) = probe_captive_redirect_raw(Duration::from_secs(2)) {
-                return NetStatus::CaptivePortal { redirect };
+            // 本机系统 DNS 失败（os error 11001）时，直连公网 IP:80 区分三类情况：
+            // 1) 被 AC 劫持返回门户页 -> CaptivePortal
+            // 2) 收到真实外网 HTTP 响应 -> 外网已放行（仅系统 DNS 故障或代理远端解析），判定 Connected
+            // 3) 纯 IP 也不可达 -> 门户在线时暂记 DnsPending，否则 Disconnected
+            match probe_raw_ip(Duration::from_secs(2)) {
+                RawIpProbe::CaptivePortal(redirect) => NetStatus::CaptivePortal { redirect },
+                RawIpProbe::Reachable => NetStatus::Connected,
+                RawIpProbe::Unreachable => {
+                    if portal.is_some_and(|p| p.online) {
+                        log_warn!(
+                            "DNS 解析 {host}:{port} 失败: {e}（门户已在线，外网直连暂不可达）"
+                        );
+                        return NetStatus::DnsPending;
+                    }
+                    log_warn!("DNS 解析 {host}:{port} 失败: {e}");
+                    NetStatus::Disconnected {
+                        reason: format!("DNS 解析 {host} 失败: {e}"),
+                    }
+                }
             }
-            if portal.is_some_and(|p| p.online) {
-                log_warn!("DNS 解析 {host}:{port} 失败: {e}（门户已在线，DNS 暂未就绪）");
-                return NetStatus::DnsPending;
-            }
-            log_warn!("DNS 解析 {host}:{port} 失败: {e}");
-            NetStatus::Disconnected { reason: format!("DNS 解析 {host} 失败: {e}") }
         }
         Err(RawHttpErr::Io(reason)) => NetStatus::Disconnected { reason },
     }
@@ -196,15 +226,58 @@ fn synth_portal_redirect(portal_host: &str, ps: &PortalStatus) -> String {
     }
 }
 
-/// 向固定外网 IP:80 发无 DNS HTTP 请求，探测是否被 AC 劫持返回重定向或门户 JS 页。
-fn probe_captive_redirect_raw(timeout: Duration) -> Option<String> {
-    let resp = raw_http_get(RAW_IP_PROBE_HOST, 80, "/", RAW_IP_PROBE_HOST, timeout).ok()?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RawIpProbe {
+    /// 收到真实外网 HTTP 响应且无门户劫持
+    Reachable,
+    /// 被 AC 劫持到门户登录页
+    CaptivePortal(String),
+    /// 纯 IP 探测连接失败或无有效响应
+    Unreachable,
+}
+
+fn classify_raw_ip_response(probe_host: &str, resp: &RawHttpResp) -> RawIpProbe {
     if let Some(loc) = resp.location.as_deref() {
-        if is_portal_redirect(RAW_IP_PROBE_HOST, loc) {
-            return Some(loc.to_string());
+        let lower = loc.trim().to_ascii_lowercase();
+        let is_https_public = lower.starts_with("https://")
+            && !has_portal_hint(&lower)
+            && !Config::extract_host(loc)
+                .and_then(|h| h.parse::<Ipv4Addr>().ok())
+                .is_some_and(is_private_v4);
+        if !is_https_public && is_portal_redirect(probe_host, loc) {
+            return RawIpProbe::CaptivePortal(loc.to_string());
+        }
+        return RawIpProbe::Reachable;
+    }
+    if let Some(portal_url) = detect_portal_in_body(&resp.body) {
+        return RawIpProbe::CaptivePortal(portal_url);
+    }
+    // 2xx/3xx/4xx（如 223.5.5.5 返回 404、1.1.1.1 返回 403）说明真实外网已放行
+    if (200..500).contains(&resp.status) {
+        return RawIpProbe::Reachable;
+    }
+    RawIpProbe::Unreachable
+}
+
+/// 向公网纯 IP:80 发无 DNS HTTP 请求，同时区分外网已放行、门户劫持与完全不可达。
+fn probe_raw_ip(timeout: Duration) -> RawIpProbe {
+    for &ip in RAW_IP_PROBE_HOSTS {
+        if let Ok(resp) = raw_http_get(ip, 80, "/", ip, timeout) {
+            match classify_raw_ip_response(ip, &resp) {
+                RawIpProbe::Unreachable => continue,
+                decided => return decided,
+            }
         }
     }
-    detect_portal_in_body(&resp.body)
+    RawIpProbe::Unreachable
+}
+
+/// 仅提取纯 IP 探测捕获到的门户重定向 URL。
+fn probe_captive_redirect_raw(timeout: Duration) -> Option<String> {
+    match probe_raw_ip(timeout) {
+        RawIpProbe::CaptivePortal(url) => Some(url),
+        RawIpProbe::Reachable | RawIpProbe::Unreachable => None,
+    }
 }
 
 #[derive(Debug)]
@@ -248,7 +321,9 @@ fn raw_http_get(
         }
     }
     let mut stream = stream.ok_or_else(|| {
-        let reason = last_err.map(|e| e.to_string()).unwrap_or_else(|| "无可用地址".into());
+        let reason = last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "无可用地址".into());
         RawHttpErr::Io(format!("连接 {addr} 失败: {reason}"))
     })?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -310,7 +385,8 @@ fn raw_http_get(
         Some((h, b)) => (h, b),
         None => (raw.as_ref(), ""),
     };
-    let status = parse_status_code(head).ok_or_else(|| RawHttpErr::Io("无有效 HTTP 响应".into()))?;
+    let status =
+        parse_status_code(head).ok_or_else(|| RawHttpErr::Io("无有效 HTTP 响应".into()))?;
     let location = extract_location(head);
 
     Ok(RawHttpResp {
@@ -321,9 +397,7 @@ fn raw_http_get(
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
 fn parse_content_length(head: &str) -> Option<usize> {
@@ -371,7 +445,9 @@ fn extract_location(head: &str) -> Option<String> {
 fn classify_http_response(req_host: &str, req_path: &str, resp: &RawHttpResp) -> NetStatus {
     if let Some(loc) = &resp.location {
         if is_portal_redirect(req_host, loc) {
-            return NetStatus::CaptivePortal { redirect: loc.clone() };
+            return NetStatus::CaptivePortal {
+                redirect: loc.clone(),
+            };
         }
         // 同域 HTTP→HTTPS 升级跳转（如 http://www.baidu.com -> https://www.baidu.com/）属于正常外网
         return NetStatus::Connected;
@@ -381,7 +457,9 @@ fn classify_http_response(req_host: &str, req_path: &str, resp: &RawHttpResp) ->
     }
     if (200..300).contains(&resp.status) {
         if let Some(portal_url) = detect_portal_in_body(&resp.body) {
-            return NetStatus::CaptivePortal { redirect: portal_url };
+            return NetStatus::CaptivePortal {
+                redirect: portal_url,
+            };
         }
         // 对明确要求 204 的端点，200 但非空 body 很可能是劫持页
         if req_path.contains("generate_204") && !resp.body.trim().is_empty() {
@@ -403,18 +481,7 @@ pub fn is_portal_redirect(orig_host: &str, location: &str) -> bool {
         return false;
     }
     let lower = loc.to_ascii_lowercase();
-    // 明确携带校园网/Dr.COM/ePortal 参数或路径
-    const PORTAL_HINTS: &[&str] = &[
-        "wlanuserip=",
-        "wlanacip=",
-        "wlanacname=",
-        "/eportal",
-        "/drcom",
-        "a79.htm",
-        "srun_portal",
-        "portal/login",
-    ];
-    if PORTAL_HINTS.iter().any(|h| lower.contains(h)) {
+    if has_portal_hint(&lower) {
         return true;
     }
     let Some(target_host) = Config::extract_host(loc) else {
@@ -428,6 +495,19 @@ pub fn is_portal_redirect(orig_host: &str, location: &str) -> bool {
     }
     // 同站点（完全相同或同主域，如 baidu.com / www.baidu.com）不算门户劫持
     !same_registrable_domain(orig_host, &target_host)
+}
+fn has_portal_hint(lower: &str) -> bool {
+    const PORTAL_HINTS: &[&str] = &[
+        "wlanuserip=",
+        "wlanacip=",
+        "wlanacname=",
+        "/eportal",
+        "/drcom",
+        "a79.htm",
+        "srun_portal",
+        "portal/login",
+    ];
+    PORTAL_HINTS.iter().any(|h| lower.contains(h))
 }
 
 fn is_private_v4(ip: Ipv4Addr) -> bool {
@@ -466,7 +546,12 @@ pub fn detect_portal_in_body(body: &str) -> Option<String> {
         || lower.contains("wlanacip=");
 
     if let Some(url) = extract_embedded_http_url(body) {
-        if is_drcom_page || lower.contains("location.href") || lower.contains("location.replace") || lower.contains("http-equiv=\"refresh\"") || lower.contains("http-equiv='refresh'") {
+        if is_drcom_page
+            || lower.contains("location.href")
+            || lower.contains("location.replace")
+            || lower.contains("http-equiv=\"refresh\"")
+            || lower.contains("http-equiv='refresh'")
+        {
             let u_lower = url.to_ascii_lowercase();
             let looks_portal = u_lower.contains("wlanuserip=")
                 || u_lower.contains("wlanacip=")
@@ -518,7 +603,9 @@ fn check_https(url: &str, timeout: Duration) -> NetStatus {
                 _ => NetStatus::Connected,
             }
         }
-        Err(e) => NetStatus::Disconnected { reason: e.to_string() },
+        Err(e) => NetStatus::Disconnected {
+            reason: e.to_string(),
+        },
     }
 }
 
@@ -610,10 +697,16 @@ mod tests {
 
     #[test]
     fn same_domain_https_upgrade_is_not_portal() {
-        assert!(!is_portal_redirect("www.baidu.com", "https://www.baidu.com/"));
+        assert!(!is_portal_redirect(
+            "www.baidu.com",
+            "https://www.baidu.com/"
+        ));
         assert!(!is_portal_redirect("www.baidu.com", "https://m.baidu.com/"));
         assert!(!is_portal_redirect("www.baidu.com", "/index.html"));
-        assert!(is_portal_redirect("www.baidu.com", "http://10.10.102.50/a79.htm?wlanuserip=10.52.16.83"));
+        assert!(is_portal_redirect(
+            "www.baidu.com",
+            "http://10.10.102.50/a79.htm?wlanuserip=10.52.16.83"
+        ));
         assert!(is_portal_redirect("223.5.5.5", "http://10.10.102.50/"));
     }
 
@@ -624,7 +717,8 @@ mod tests {
             detect_portal_in_body(js_hijack).as_deref(),
             Some("http://10.10.102.50/a79.htm?wlanuserip=10.52.16.83&wlanacip=10.10.102.49")
         );
-        let normal_baidu = "<html><head><title>百度一下，你就知道</title></head><body>ok</body></html>";
+        let normal_baidu =
+            "<html><head><title>百度一下，你就知道</title></head><body>ok</body></html>";
         assert_eq!(detect_portal_in_body(normal_baidu), None);
     }
 
@@ -676,8 +770,14 @@ mod tests {
         });
 
         let started = std::time::Instant::now();
-        let resp = raw_http_get("127.0.0.1", port, "/drcom/chkstatus", "127.0.0.1", Duration::from_secs(4))
-            .expect("should parse keep-alive response");
+        let resp = raw_http_get(
+            "127.0.0.1",
+            port,
+            "/drcom/chkstatus",
+            "127.0.0.1",
+            Duration::from_secs(4),
+        )
+        .expect("should parse keep-alive response");
         let elapsed = started.elapsed();
         assert_eq!(resp.status, 200);
         assert!(resp.body.contains("10.20.30.40"));
@@ -686,5 +786,68 @@ mod tests {
             "expected prompt return on Content-Length, got {elapsed:?}"
         );
         drop(handle);
+    }
+
+    #[test]
+    fn raw_ip_probe_distinguishes_reachable_portal_and_server_error() {
+        let ali_404 = RawHttpResp {
+            status: 404,
+            location: None,
+            body: "\n".into(),
+        };
+        assert_eq!(
+            classify_raw_ip_response("223.5.5.5", &ali_404),
+            RawIpProbe::Reachable
+        );
+
+        let cf_403 = RawHttpResp {
+            status: 403,
+            location: None,
+            body: "Forbidden".into(),
+        };
+        assert_eq!(
+            classify_raw_ip_response("1.1.1.1", &cf_403),
+            RawIpProbe::Reachable
+        );
+
+        let https_redirect = RawHttpResp {
+            status: 301,
+            location: Some("https://one.one.one.one/".into()),
+            body: String::new(),
+        };
+        assert_eq!(
+            classify_raw_ip_response("1.1.1.1", &https_redirect),
+            RawIpProbe::Reachable
+        );
+
+        let portal_302 = RawHttpResp {
+            status: 302,
+            location: Some("http://10.10.102.50/a79.htm?wlanuserip=10.20.30.40".into()),
+            body: String::new(),
+        };
+        assert_eq!(
+            classify_raw_ip_response("223.5.5.5", &portal_302),
+            RawIpProbe::CaptivePortal("http://10.10.102.50/a79.htm?wlanuserip=10.20.30.40".into())
+        );
+
+        let portal_200_js = RawHttpResp {
+            status: 200,
+            location: None,
+            body: "<script>location.href='http://10.10.102.50/eportal/index.jsp?wlanacip=10.10.102.49'</script>".into(),
+        };
+        assert!(matches!(
+            classify_raw_ip_response("223.5.5.5", &portal_200_js),
+            RawIpProbe::CaptivePortal(_)
+        ));
+
+        let err_502 = RawHttpResp {
+            status: 502,
+            location: None,
+            body: "Bad Gateway".into(),
+        };
+        assert_eq!(
+            classify_raw_ip_response("223.5.5.5", &err_502),
+            RawIpProbe::Unreachable
+        );
     }
 }
