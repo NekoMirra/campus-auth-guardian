@@ -19,6 +19,7 @@ namespace CampusAuthGuardian
         {
             InitializeComponent();
             Title = "校园网认证守护 CampusAuthGuardian";
+            TitleVersionText.Text = "v" + AppVersion.Current;
 
             // Mica 现代背景
             ExtendsContentIntoTitleBar = true;
@@ -160,17 +161,34 @@ namespace CampusAuthGuardian
                             && (okEl.ValueKind == JsonValueKind.True
                                 || (okEl.ValueKind == JsonValueKind.String && okEl.GetString() == "true"));
                         string detail = root.TryGetProperty("detail", out var m) ? m.GetString() ?? "" : "";
+                        LastUpdateTime.Text = $"最近认证：{DateTime.Now:HH:mm:ss}";
                         if (ok)
                         {
                             StatusIcon.Glyph = "\uE8D7";
                             StatusText.Text = "认证成功";
                             StatusLight.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(MSGB(0x6C, 0xB8, 0x3F));
                             DetailText.Text = detail == "already_online" ? "本机已在线（无需重复认证）" : "Portal 协议认证成功";
+                            AuthLight.Fill = new Microsoft.UI.Xaml.Media.SolidColorBrush(MSGB(0x6C, 0xB8, 0x3F));
+                            AuthStatusText.Text = "已认证";
+                            AuthDetailText.Text = DetailText.Text;
+                            StatusInfoBar.IsOpen = false;
                             _tray.ShowBalloon("校园网认证", detail == "already_online" ? "已在线，无需重复认证" : "认证成功，网络已连接");
                         }
                         else
                         {
-                            _tray.ShowBalloon("校园网认证失败", string.IsNullOrEmpty(detail) ? "认证未成功" : Truncate(detail, 120));
+                            string reason = string.IsNullOrEmpty(detail) ? "认证未成功，请查看运行日志" : Truncate(detail, 120);
+                            StatusIcon.Glyph = "\uE783";
+                            StatusText.Text = "认证失败";
+                            StatusLight.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(MSGB(0xE5, 0x4C, 0x52));
+                            DetailText.Text = reason;
+                            AuthLight.Fill = new Microsoft.UI.Xaml.Media.SolidColorBrush(MSGB(0xE5, 0x4C, 0x52));
+                            AuthStatusText.Text = "认证失败";
+                            AuthDetailText.Text = reason;
+                            StatusInfoBar.Severity = InfoBarSeverity.Error;
+                            StatusInfoBar.Title = "校园网认证失败";
+                            StatusInfoBar.Message = reason;
+                            StatusInfoBar.IsOpen = true;
+                            _tray.ShowBalloon("校园网认证失败", reason);
                         }
                         RefreshLogs();
                     }
@@ -185,6 +203,7 @@ namespace CampusAuthGuardian
                                 : (int.TryParse(stEl.GetString(), out var n) ? n : 0);
                         }
                         bool running = stNum != 0;
+                        _tray.SetGuardianState(running);
                         if (!_suppressToggle && GuardianToggle.IsOn != running)
                         {
                             _suppressToggle = true;
@@ -215,13 +234,17 @@ namespace CampusAuthGuardian
         private void RefreshStatus()
         {
             int st = Native.GuardianState();
-            DetailText.Text = st switch
+            if (!StatusInfoBar.IsOpen || StatusInfoBar.Severity != InfoBarSeverity.Error)
             {
-                1 => "守护模式监控中，断网将自动重连",
-                2 => "正在认证…",
-                _ => "守护模式未启动",
-            };
+                DetailText.Text = st switch
+                {
+                    1 => "守护模式监控中，断网将自动重连",
+                    2 => "正在认证…",
+                    _ => "守护模式未启动",
+                };
+            }
             bool running = st is 1 or 2;
+            _tray.SetGuardianState(running);
             if (!_suppressToggle && GuardianToggle.IsOn != running)
             {
                 _suppressToggle = true;
@@ -354,25 +377,31 @@ namespace CampusAuthGuardian
             }
         }
 
-        private void Logout_Click(object sender, RoutedEventArgs e)
+        private async void Logout_Click(object sender, RoutedEventArgs e)
         {
-            // ePortal 注销：logout URL 直接 GET
-            string base_ = JsonPick(Native.ConfigJson(), "auth_url");
-            int ep = base_.IndexOf("/eportal");
-            if (ep > 0)
+            StatusInfoBar.Severity = InfoBarSeverity.Informational;
+            StatusInfoBar.Title = "正在注销";
+            StatusInfoBar.Message = "正在向校园网门户发送注销请求…";
+            StatusInfoBar.IsOpen = true;
+
+            string raw = await Task.Run(() => Native.Logout());
+            bool ok = false;
+            string msg = "注销请求已发送";
+            try
             {
-                string logoutUrl = base_[..ep] + "/eportal/portal/logout?callback=dr1005";
-                Task.Run(async () =>
+                using var doc = JsonDocument.Parse(raw);
+                ok = doc.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
+                if (doc.RootElement.TryGetProperty("msg", out var mEl) && !string.IsNullOrEmpty(mEl.GetString()))
                 {
-                    try
-                    {
-                        using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(8) };
-                        await http.GetAsync(logoutUrl);
-                    }
-                    catch { }
-                    Native.AuthNow(); // 触发一次状态同步
-                });
+                    msg = mEl.GetString()!;
+                }
             }
+            catch (JsonException) { }
+            StatusInfoBar.Severity = ok ? InfoBarSeverity.Success : InfoBarSeverity.Warning;
+            StatusInfoBar.Title = ok ? "已注销" : "注销异常";
+            StatusInfoBar.Message = msg;
+            StatusInfoBar.IsOpen = true;
+            RefreshLogs();
         }
 
         private void Operator_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -391,9 +420,8 @@ namespace CampusAuthGuardian
         private void Save_Click(object sender, RoutedEventArgs e)
         {
             static string Esc(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");
-            // 读取当前内核配置，用 JSON 逐字段合并（避免覆盖向导/托盘写入的字段）
+            // 不发送 guardian_enabled（由内核缺键保持语义保留当前守护开关，避免布尔格式误判覆盖）
             string current = Native.ConfigJson();
-            string guardian = JsonPick(current, "guardian_enabled");
             string json = "{"
                 + $"\"auth_url\":\"{Esc(AuthUrlBox.Text)}\","
                 + $"\"check_url\":\"{Esc(CheckUrlBox.Text)}\","
@@ -403,8 +431,7 @@ namespace CampusAuthGuardian
                 + $"\"check_interval\":{(long)CheckIntervalBox.Value},"
                 + $"\"retry_interval\":{(long)RetryIntervalBox.Value},"
                 + $"\"max_retries\":{(long)MaxRetriesBox.Value},"
-                + $"\"operator\":\"{Esc(JsonPick(current, "operator"))}\","
-                + $"\"guardian_enabled\":{(guardian == "1" ? "true" : "false")}}}";
+                + $"\"operator\":\"{Esc(JsonPick(current, "operator"))}\"}}";
             int rc = Native.ConfigApply(json);
             InfoBar.IsOpen = true;
             InfoBar.Severity = rc == 0 ? InfoBarSeverity.Success : InfoBarSeverity.Error;
@@ -420,56 +447,11 @@ namespace CampusAuthGuardian
 
         private void ReloadConfig_Click(object sender, RoutedEventArgs e)
         {
-            // 重读磁盘 ini：从文件解析后回填内核（热重载）
-            try
+            if (Native.ReloadConfig() == 0)
             {
-                string text = File.ReadAllText(App.ConfigPath);
-                string json = IniToJson(text);
-                Native.ConfigApply(json);
                 LoadSettings();
                 RefreshStatus();
             }
-            catch { }
-        }
-
-        private static string IniToJson(string ini)
-        {
-            static string Val(string text, string key)
-            {
-                foreach (var line in text.Split('\n'))
-                {
-                    var l = line.Trim();
-                    if (l.StartsWith(key, StringComparison.OrdinalIgnoreCase))
-                    {
-                        int eq = l.IndexOf('=');
-                        if (eq > 0) return l[(eq + 1)..].Trim();
-                    }
-                }
-                return "";
-            }
-            static string EscQ(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");
-            string auth = Val(ini, "auth_url");
-            string check = Val(ini, "check_url");
-            string sid = Val(ini, "student_id");
-            string op = Val(ini, "operator_type");
-            string pw = Val(ini, "user_password");
-            string ip = Val(ini, "fixed_ip");
-            string interval = Val(ini, "check_interval");
-            string retry = Val(ini, "retry_interval");
-            string max = Val(ini, "max_retries");
-            _ = long.TryParse(interval, out long ci);
-            _ = long.TryParse(retry, out long ri);
-            _ = long.TryParse(max, out long mr);
-            return "{"
-                + "\"auth_url\":\"" + EscQ(auth) + "\","
-                + "\"check_url\":\"" + EscQ(check) + "\","
-                + "\"student_id\":\"" + EscQ(sid) + "\","
-                + "\"operator\":\"" + EscQ(op) + "\","
-                + "\"password\":\"" + EscQ(pw) + "\","
-                + "\"fixed_ip\":\"" + EscQ(ip) + "\","
-                + "\"check_interval\":" + ci + ","
-                + "\"retry_interval\":" + ri + ","
-                + "\"max_retries\":" + mr + "}";
         }
 
         private void RefreshLogs_Click(object sender, RoutedEventArgs e) => RefreshLogs();

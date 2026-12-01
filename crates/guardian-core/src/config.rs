@@ -30,6 +30,16 @@ impl Operator {
         }
     }
 
+    /// Dr.COM ePortal 账号运营商后缀（与现网门户 carrier 配置一致：校园网为空后缀）。
+    pub fn portal_suffix(self) -> &'static str {
+        match self {
+            Operator::Campus => "",
+            Operator::Cmcc => "@cmcc",
+            Operator::Unicom => "@unicom",
+            Operator::Telecom => "@telecom",
+        }
+    }
+
     /// 全部运营商，供 UI 下拉框使用。
     pub const ALL: [Operator; 4] = [
         Operator::Campus,
@@ -132,9 +142,44 @@ impl Config {
             .trim_end_matches('/')
     }
 
-    /// ePortal 登录页地址，用于抓取 PHPSESSID。
-    pub fn login_page_url(&self) -> String {
-        format!("{}/srun_portal_pc.php?ac_id=1&", self.portal_base())
+    /// 从 URL 提取主机名或 IP（去掉 scheme、路径与端口）。
+    pub fn extract_host(url: &str) -> Option<String> {
+        let s = url.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let after_scheme = s.split("://").nth(1).unwrap_or(s);
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return None;
+        }
+        let host = if let Some(rest) = authority.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        (!host.is_empty()).then(|| host.to_string())
+    }
+
+    /// 认证服务器主机（如 `10.10.102.50`）。
+    pub fn portal_host(&self) -> Option<String> {
+        Self::extract_host(&self.auth_url)
+    }
+
+    /// Dr.COM 80 端口基础地址（用于 `/drcom/chkstatus` 与门户首页）。
+    pub fn portal_http_base(&self) -> Option<String> {
+        self.portal_host().map(|h| format!("http://{h}"))
+    }
+
+    /// Dr.COM 状态查询地址（80 端口，不依赖外网 DNS）。
+    pub fn chkstatus_url(&self) -> Option<String> {
+        self.portal_http_base()
+            .map(|b| format!("{b}/drcom/chkstatus?callback=dr1002"))
+    }
+
+    /// ePortal 注销接口地址。
+    pub fn logout_url(&self) -> String {
+        format!("{}/eportal/portal/logout", self.portal_base())
     }
 }
 
@@ -391,6 +436,21 @@ mod tests {
     fn portal_base_strips_path() {
         let cfg = Config::parse("[network]\nauth_url = http://10.10.102.50:801/eportal/portal/login\n");
         assert_eq!(cfg.portal_base(), "http://10.10.102.50:801");
+    }
+
+    #[test]
+    fn portal_host_and_suffix_helpers() {
+        let cfg = Config::parse("[network]\nauth_url = http://10.10.102.50:801/eportal/portal/login\n");
+        assert_eq!(cfg.portal_host().as_deref(), Some("10.10.102.50"));
+        assert_eq!(cfg.portal_http_base().as_deref(), Some("http://10.10.102.50"));
+        assert_eq!(
+            cfg.chkstatus_url().as_deref(),
+            Some("http://10.10.102.50/drcom/chkstatus?callback=dr1002")
+        );
+        assert_eq!(Operator::Campus.portal_suffix(), "");
+        assert_eq!(Operator::Unicom.portal_suffix(), "@unicom");
+        assert_eq!(Operator::Cmcc.portal_suffix(), "@cmcc");
+        assert_eq!(Operator::Telecom.portal_suffix(), "@telecom");
     }
 
     #[test]

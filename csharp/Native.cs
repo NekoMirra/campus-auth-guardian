@@ -21,11 +21,16 @@ namespace CampusAuthGuardian
         private static extern CStringOut GuardianConfigJson();
 
         [DllImport("guardian_core", EntryPoint = "guardian_auth_now", CallingConvention = CallingConvention.Cdecl)]
-        private static extern void GuardianAuthNowVoid();
-
-        [DllImport("guardian_core", EntryPoint = "guardian_auth_now", CallingConvention = CallingConvention.Cdecl)]
         private static extern CStringOut GuardianAuthNowRet();
 
+        [DllImport("guardian_core", EntryPoint = "guardian_logout", CallingConvention = CallingConvention.Cdecl)]
+        private static extern CStringOut GuardianLogoutRet();
+
+        [DllImport("guardian_core", EntryPoint = "guardian_reload_config", CallingConvention = CallingConvention.Cdecl)]
+        public static extern int GuardianReloadConfig();
+
+        [DllImport("guardian_core", EntryPoint = "guardian_shutdown", CallingConvention = CallingConvention.Cdecl)]
+        public static extern void GuardianShutdown();
         [DllImport("guardian_core", EntryPoint = "guardian_recent_logs", CallingConvention = CallingConvention.Cdecl)]
         private static extern CStringOut GuardianRecentLogs();
 
@@ -74,9 +79,9 @@ namespace CampusAuthGuardian
         }
 
         public static string ConfigJson() => TakeString(GuardianConfigJson());
-        public static void AuthNowFireAndForget() => GuardianAuthNowVoid();
-
         public static string AuthNow() => TakeString(GuardianAuthNowRet());
+        public static string Logout() => TakeString(GuardianLogoutRet());
+        public static int ReloadConfig() => GuardianReloadConfig();
         public static string RecentLogs() => TakeString(GuardianRecentLogs());
 
         public static int ConfigApply(string json) => GuardianConfigApply(json, (UIntPtr)System.Text.Encoding.UTF8.GetByteCount(json));

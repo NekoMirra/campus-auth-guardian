@@ -230,28 +230,14 @@ namespace CampusAuthGuardian
                 case IDM_OP_UNICOM: Native.SetOperator("unicom"); break;
                 case IDM_OP_TELECOM: Native.SetOperator("telecom"); break;
                 case IDM_LOGOUT:
-                    string base_ = JsonPick(Native.ConfigJson(), "auth_url");
-                    int ep = base_.IndexOf("/eportal");
-                    if (ep > 0)
-                    {
-                        string logoutUrl = base_[..ep] + "/eportal/portal/logout?callback=dr1005";
-                        Task.Run(async () =>
-                        {
-                            try
-                            {
-                                using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(8) };
-                                await http.GetAsync(logoutUrl);
-                            }
-                            catch { }
-                        });
-                    }
+                    Task.Run(() => Native.Logout());
                     break;
                 case IDM_SHOW:
                     RestoreRequested?.Invoke();
                     break;
                 case IDM_EXIT:
-                    // 优雅退出：停守护 -> 删托盘 -> 关主窗（触发 Closed 清理链）
-                    Native.GuardianSetEnabled(0);
+                    // 优雅退出：停后台线程（不改动配置中的守护开关）-> 删托盘 -> 关主窗
+                    Native.GuardianShutdown();
                     Dispose();
                     _owner.DispatcherQueue.TryEnqueue(() => _owner.Close());
                     break;

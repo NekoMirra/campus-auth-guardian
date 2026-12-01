@@ -178,6 +178,33 @@ pub extern "C" fn guardian_auth_now() -> CStringOut {
     out_string(&s)
 }
 
+/// 门户注销（阻塞，无代理直连，返回 JSON）。
+#[unsafe(no_mangle)]
+pub extern "C" fn guardian_logout() -> CStringOut {
+    let s = match guardian().logout_once() {
+        Ok(msg) => serde_json::json!({"ok": true, "msg": msg}).to_string(),
+        Err(msg) => serde_json::json!({"ok": false, "msg": msg}).to_string(),
+    };
+    out_string(&s)
+}
+
+/// 从磁盘热重载配置文件。返回 0 成功，-2 失败。
+#[unsafe(no_mangle)]
+pub extern "C" fn guardian_reload_config() -> c_int {
+    match guardian().reload_config() {
+        Ok(()) => 0,
+        Err(_) => -2,
+    }
+}
+
+/// 优雅停止后台工作线程（退出时调用，不改动磁盘 guardian_enabled 配置）。
+#[unsafe(no_mangle)]
+pub extern "C" fn guardian_shutdown() {
+    if let Some(g) = GUARDIAN.get() {
+        g.stop();
+    }
+}
+
 /// 开关守护模式。1=开，0=关。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn guardian_set_enabled(on: c_int) {
@@ -269,36 +296,46 @@ fn state_code(s: GuardianState) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn guardian_probe_server(auth_url: *const c_char, len: usize) -> CStringOut {
     let bytes = unsafe { slice::from_raw_parts(auth_url as *const u8, len) };
-    let url = std::str::from_utf8(bytes).unwrap_or("");
+    let raw = std::str::from_utf8(bytes).unwrap_or("").trim();
     let mut issues: Vec<serde_json::Value> = Vec::new();
 
-    if url.is_empty() {
+    if raw.is_empty() {
         issues.push(serde_json::json!("auth_url 为空"));
     }
-    let base = url.split("/eportal").next().unwrap_or("").trim_end_matches('/');
+    let normalized = Config::normalize_auth_url(raw);
+    let base = normalized
+        .split("/eportal")
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
     let mut reachable = false;
     let mut http_status: Option<u16> = None;
     let mut latency_ms: Option<u64> = None;
 
-    if !base.is_empty() {
+    if let Some(host) = Config::extract_host(&normalized) {
         let started = std::time::Instant::now();
-        match crate::netcheck::check(base, std::time::Duration::from_secs(6)) {
-            crate::netcheck::NetStatus::Connected => {
-                reachable = true;
-                latency_ms = Some(started.elapsed().as_millis() as u64);
-                http_status = Some(200);
-            }
-            crate::netcheck::NetStatus::CaptivePortal { .. } => {
-                // 门户响应本身说明服务器在
-                reachable = true;
-                latency_ms = Some(started.elapsed().as_millis() as u64);
-                http_status = Some(302);
-            }
-            crate::netcheck::NetStatus::DnsPending => {
-                issues.push(serde_json::json!("DNS 暂不可用（可能需要先认证）"));
-            }
-            crate::netcheck::NetStatus::Disconnected { reason } => {
-                issues.push(serde_json::json!(format!("服务器不可达: {reason}")));
+        if crate::netcheck::query_drcom_status(&host, std::time::Duration::from_secs(4)).is_some() {
+            reachable = true;
+            latency_ms = Some(started.elapsed().as_millis() as u64);
+            http_status = Some(200);
+        } else if !base.is_empty() {
+            match crate::netcheck::check(base, std::time::Duration::from_secs(5)) {
+                crate::netcheck::NetStatus::Connected => {
+                    reachable = true;
+                    latency_ms = Some(started.elapsed().as_millis() as u64);
+                    http_status = Some(200);
+                }
+                crate::netcheck::NetStatus::CaptivePortal { .. } => {
+                    reachable = true;
+                    latency_ms = Some(started.elapsed().as_millis() as u64);
+                    http_status = Some(302);
+                }
+                crate::netcheck::NetStatus::DnsPending => {
+                    issues.push(serde_json::json!("DNS 暂不可用（可能需要先认证）"));
+                }
+                crate::netcheck::NetStatus::Disconnected { reason } => {
+                    issues.push(serde_json::json!(format!("服务器不可达: {reason}")));
+                }
             }
         }
     }
