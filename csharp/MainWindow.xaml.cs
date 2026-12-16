@@ -428,7 +428,17 @@ namespace CampusAuthGuardian
         private void Autostart_Toggled(object sender, RoutedEventArgs e)
         {
             if (_suppressToggle) return;
-            Native.GuardianSetAutostart(AutostartToggle.IsOn ? 1 : 0);
+            bool want = AutostartToggle.IsOn;
+            int rc = Native.GuardianSetAutostart(want ? 1 : 0);
+            if (rc != 0)
+            {
+                _suppressToggle = true;
+                AutostartToggle.IsOn = !want;
+                _suppressToggle = false;
+                InfoBar.IsOpen = true;
+                InfoBar.Severity = InfoBarSeverity.Error;
+                InfoBar.Message = $"开机自启设置失败（{rc}）";
+            }
         }
 
         private void Save_Click(object sender, RoutedEventArgs e)

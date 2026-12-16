@@ -386,7 +386,7 @@ pub unsafe extern "C" fn guardian_set_operator(op: *const c_char, len: usize) ->
     }
 }
 
-/// 开机自启注册表写入（HKCU\...\Run）。`on`=1 注册，0 移除。返回 0 成功。
+/// 开机自启注册表写入（HKCU\...\Run + StartupApproved\Run 启用标记）。`on`=1 注册，0 移除。返回 0 成功。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn guardian_set_autostart(on: c_int) -> c_int {
     let exe = match std::env::current_exe() {
@@ -399,7 +399,7 @@ pub unsafe extern "C" fn guardian_set_autostart(on: c_int) -> c_int {
     }
 }
 
-/// 查询开机自启是否已设置。
+/// 查询开机自启当前是否真正生效（Run 项存在、目标存在且未被 Windows 禁用）。
 #[unsafe(no_mangle)]
 pub extern "C" fn guardian_is_autostart() -> c_int {
     match autostart_query() {
@@ -413,6 +413,7 @@ const HKEY_CURRENT_USER: usize = 0x8000_0001;
 const KEY_READ: u32 = 0x20019;
 const KEY_WRITE: u32 = 0x20006;
 const REG_VALUE_TYPE_SZ: u32 = 1;
+const REG_BINARY: u32 = 3;
 const ERROR_SUCCESS: i32 = 0;
 const REG_SZ: u32 = REG_VALUE_TYPE_SZ;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
@@ -475,6 +476,151 @@ fn utf16z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn startup_approved_key_utf16() -> Vec<u16> {
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn decode_utf16z(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&c| c != 0)
+        .collect()
+}
+
+fn parse_autostart_target(bytes: &[u8]) -> String {
+    let units = decode_utf16z(bytes);
+    String::from_utf16_lossy(&units)
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .to_string()
+}
+
+/// Windows Task Manager 在 StartupApproved\Run 中用首字节奇偶记录启用/禁用：
+/// 0x02/0x06 为启用，0x03/0x07 为禁用（后 8 字节为禁用时间 FILETIME）。
+fn is_startup_approved_disabled(data: &[u8]) -> bool {
+    data.first().is_some_and(|b| (b & 1) == 1)
+}
+
+fn read_reg_value(hk: usize, name: &[u16]) -> Result<(u32, Vec<u8>), i32> {
+    let mut typ: u32 = 0;
+    let mut cb: u32 = 0;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hk,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut typ,
+            std::ptr::null_mut(),
+            &mut cb,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(rc);
+    }
+    if cb == 0 {
+        return Ok((typ, Vec::new()));
+    }
+    let mut buf = vec![0u8; cb as usize];
+    let rc = unsafe {
+        RegQueryValueExW(
+            hk,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut typ,
+            buf.as_mut_ptr(),
+            &mut cb,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(rc);
+    }
+    buf.truncate(cb as usize);
+    Ok((typ, buf))
+}
+
+fn is_startup_disabled_by_windows() -> Option<bool> {
+    let key = startup_approved_key_utf16();
+    let name = value_name_utf16();
+    let mut hk = 0usize;
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_READ, &mut hk) };
+    if rc == ERROR_FILE_NOT_FOUND {
+        return Some(false);
+    }
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    let result = match read_reg_value(hk, &name) {
+        Ok((typ, data)) if typ == REG_BINARY && !data.is_empty() => {
+            Some(is_startup_approved_disabled(&data))
+        }
+        Ok(_) | Err(ERROR_FILE_NOT_FOUND) => Some(false),
+        Err(_) => None,
+    };
+    unsafe { RegCloseKey(hk) };
+    result
+}
+
+fn set_startup_approved(enabled: bool) -> Result<(), ()> {
+    let key = startup_approved_key_utf16();
+    let name = value_name_utf16();
+    if !enabled {
+        let mut hk = 0usize;
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_WRITE, &mut hk) };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(());
+        }
+        let del = unsafe { RegDeleteValueW(hk, name.as_ptr()) };
+        unsafe { RegCloseKey(hk) };
+        return if del == ERROR_SUCCESS || del == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(())
+        };
+    }
+    let mut hk = 0usize;
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_WRITE | KEY_READ,
+            std::ptr::null(),
+            &mut hk,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(());
+    }
+    let data: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let ok = unsafe {
+        RegSetValueExW(
+            hk,
+            name.as_ptr(),
+            0,
+            REG_BINARY,
+            data.as_ptr(),
+            data.len() as u32,
+        ) == ERROR_SUCCESS
+    };
+    unsafe { RegCloseKey(hk) };
+    if ok {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
 fn autostart_registry(on: bool, exe: &str) -> Result<(), ()> {
     let key = run_key_utf16();
     let name = value_name_utf16();
@@ -512,11 +658,10 @@ fn autostart_registry(on: bool, exe: &str) -> Result<(), ()> {
         rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND
     };
     unsafe { RegCloseKey(hk) };
-    if result {
-        Ok(())
-    } else {
-        Err(())
+    if !result {
+        return Err(());
     }
+    set_startup_approved(on)
 }
 
 fn autostart_query() -> Option<bool> {
@@ -530,26 +675,24 @@ fn autostart_query() -> Option<bool> {
     if rc != ERROR_SUCCESS {
         return None;
     }
-    let mut typ: u32 = 0;
-    let mut cb: u32 = 0;
-    let rc = unsafe {
-        RegQueryValueExW(
-            hk,
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut typ,
-            std::ptr::null_mut(),
-            &mut cb,
-        )
+    let result = match read_reg_value(hk, &name) {
+        Ok((typ, data)) if typ == REG_SZ && !data.is_empty() => {
+            let target = parse_autostart_target(&data);
+            if target.is_empty() || !std::path::Path::new(&target).exists() {
+                Some(false)
+            } else {
+                match is_startup_disabled_by_windows() {
+                    Some(true) => Some(false),
+                    Some(false) => Some(true),
+                    None => None,
+                }
+            }
+        }
+        Ok(_) | Err(ERROR_FILE_NOT_FOUND) => Some(false),
+        Err(_) => None,
     };
     unsafe { RegCloseKey(hk) };
-    if rc == ERROR_SUCCESS && typ == REG_SZ && cb > 0 {
-        Some(true)
-    } else if rc == ERROR_FILE_NOT_FOUND {
-        Some(false)
-    } else {
-        None
-    }
+    result
 }
 
 /// # Safety
@@ -597,5 +740,35 @@ mod tests {
         assert!(cfg.guardian_enabled);
         assert_eq!(cfg.max_retries, 9);
         assert_eq!(cfg.operator, Operator::Unicom);
+    }
+
+    #[test]
+    fn startup_approved_disabled_flag_parsing() {
+        assert!(!is_startup_approved_disabled(&[
+            0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]));
+        assert!(!is_startup_approved_disabled(&[
+            0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]));
+        assert!(is_startup_approved_disabled(&[
+            0x03, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8
+        ]));
+        assert!(is_startup_approved_disabled(&[
+            0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]));
+        assert!(!is_startup_approved_disabled(&[]));
+    }
+
+    #[test]
+    fn autostart_target_strips_quotes_and_nul() {
+        let raw = "\"C:\\Program Files\\CampusAuthGuardian.exe\"";
+        let mut bytes = Vec::new();
+        for u in raw.encode_utf16().chain(std::iter::once(0)) {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(
+            parse_autostart_target(&bytes),
+            "C:\\Program Files\\CampusAuthGuardian.exe"
+        );
     }
 }
